@@ -1,0 +1,5 @@
+benchmark_root: /home/hysun/reproductions/pi0/third_party/libero/libero/libero
+bddl_files: /home/hysun/reproductions/pi0/third_party/libero/libero/libero/bddl_files
+init_states: /home/hysun/reproductions/pi0/third_party/libero/libero/libero/init_files
+assets: /home/hysun/reproductions/pi0/third_party/libero/libero/libero/assets
+datasets: /home/hysun/dataset

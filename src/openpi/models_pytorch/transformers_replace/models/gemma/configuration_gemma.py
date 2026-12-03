@@ -19,81 +19,115 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+# Gemma 模型配置模块
+#
+# 本模块定义了 Gemma 模型的配置类 GemmaConfig，用于存储和控制模型的架构参数。
+#
+# Gemma 是 Google 开发的轻量级开源语言模型系列，基于 Gemini 模型技术构建。
+# 本配置类支持以下扩展功能：
+# - 自适应 RMS 归一化 (AdaRMS): 通过条件输入动态调整归一化参数
+# - 分组查询注意力 (GQA): 提高推理效率的注意力机制变体
+#
+# 主要配置参数：
+# - 模型维度 (hidden_size)
+# - 注意力头数 (num_attention_heads)
+# - 层数 (num_hidden_layers)
+# - 激活函数 (hidden_activation)
+# - 位置编码参数 (rope_theta, max_position_embeddings)
+#
+# 示例用法：
+#     >>> # 创建默认配置（类似 Gemma-7B）
+#     >>> config = GemmaConfig()
+#     >>>
+#     >>> # 创建自定义配置
+#     >>> config = GemmaConfig(
+#     ...     hidden_size=2048,
+#     ...     num_hidden_layers=18,
+#     ...     use_adarms=True,
+#     ...     adarms_cond_dim=512
+#     ... )
+#     >>>
+#     >>> # 从预训练模型加载配置
+#     >>> config = GemmaConfig.from_pretrained("google/gemma-7b")
 from typing import Optional
 from ...configuration_utils import PretrainedConfig
 
 
 class GemmaConfig(PretrainedConfig):
     r"""
-    This is the configuration class to store the configuration of a [`GemmaModel`]. It is used to instantiate an Gemma
-    model according to the specified arguments, defining the model architecture. Instantiating a configuration with the
-    defaults will yield a similar configuration to that of the Gemma-7B.
-    e.g. [google/gemma-7b](https://huggingface.co/google/gemma-7b)
-    Configuration objects inherit from [`PretrainedConfig`] and can be used to control the model outputs. Read the
-    documentation from [`PretrainedConfig`] for more information.
-    Args:
+    这是用于存储 [`GemmaModel`] 配置的类。
+    它用于根据指定的参数实例化 Gemma 模型，定义模型架构。
+    使用默认值实例化配置将产生类似 Gemma-7B 的配置，
+    例如 [google/gemma-7b](https://huggingface.co/google/gemma-7b)
+
+    配置对象继承自 [`PretrainedConfig`]，可用于控制模型输出。
+    阅读 [`PretrainedConfig`] 的文档以获取更多信息。
+
+    参数:
         vocab_size (`int`, *optional*, defaults to 256000):
-            Vocabulary size of the Gemma model. Defines the number of different tokens that can be represented by the
-            `inputs_ids` passed when calling [`GemmaModel`]
+            Gemma 模型的词汇表大小。定义了调用 [`GemmaModel`] 时可以表示的不同 token 数量
         hidden_size (`int`, *optional*, defaults to 3072):
-            Dimension of the hidden representations.
+            隐藏表示的维度。
         intermediate_size (`int`, *optional*, defaults to 24576):
-            Dimension of the MLP representations.
+            MLP 表示的维度。
         num_hidden_layers (`int`, *optional*, defaults to 28):
-            Number of hidden layers in the Transformer decoder.
+            Transformer 解码器中的隐藏层数。
         num_attention_heads (`int`, *optional*, defaults to 16):
-            Number of attention heads for each attention layer in the Transformer decoder.
+            Transformer 解码器中每个注意力层的注意力头数。
         num_key_value_heads (`int`, *optional*, defaults to 16):
-            This is the number of key_value heads that should be used to implement Grouped Query Attention. If
-            `num_key_value_heads=num_attention_heads`, the model will use Multi Head Attention (MHA), if
-            `num_key_value_heads=1` the model will use Multi Query Attention (MQA) otherwise GQA is used. When
-            converting a multi-head checkpoint to a GQA checkpoint, each group key and value head should be constructed
-            by meanpooling all the original heads within that group. For more details, check out [this
-            paper](https://huggingface.co/papers/2305.13245). If it is not specified, will default to
-            `num_attention_heads`.
+            这是用于实现分组查询注意力 (Grouped Query Attention, GQA) 的键值头数。
+            如果 `num_key_value_heads=num_attention_heads`，模型将使用多头注意力 (MHA)；
+            如果 `num_key_value_heads=1`，模型将使用多查询注意力 (MQA)；
+            否则使用 GQA。更多详情请参阅
+            [此论文](https://huggingface.co/papers/2305.13245)。
+            如果未指定，默认为 `num_attention_heads`。
         head_dim (`int`, *optional*, defaults to 256):
-            The attention head dimension.
+            注意力头的维度。
         hidden_act (`str` or `function`, *optional*, defaults to `"gelu_pytorch_tanh"`):
-            The legacy activation function. It is overwritten by the `hidden_activation`.
+            传统激活函数。已被 `hidden_activation` 覆盖。
         hidden_activation (`str` or `function`, *optional*):
-            The non-linear activation function (function or string) in the decoder. Will default to `"gelu_pytorch_tanh"`
-            if not specified. `"gelu_pytorch_tanh"` uses an approximation of the `"gelu"` activation function.
+            解码器中的非线性激活函数（函数或字符串）。
+            如果未指定，默认为 `"gelu_pytorch_tanh"`。
+            `"gelu_pytorch_tanh"` 使用 `"gelu"` 激活函数的近似。
         max_position_embeddings (`int`, *optional*, defaults to 8192):
-            The maximum sequence length that this model might ever be used with.
+            此模型可能使用的最大序列长度。
         initializer_range (`float`, *optional*, defaults to 0.02):
-            The standard deviation of the truncated_normal_initializer for initializing all weight matrices.
+            用于初始化所有权重矩阵的 truncated_normal_initializer 的标准差。
         rms_norm_eps (`float`, *optional*, defaults to 1e-06):
-            The epsilon used by the rms normalization layers.
+            RMS 归一化层使用的 epsilon。
         use_cache (`bool`, *optional*, defaults to `True`):
-            Whether or not the model should return the last key/values attentions (not used by all models). Only
-            relevant if `config.is_decoder=True`.
+            模型是否应返回最后的键/值注意力（并非所有模型都使用）。
+            仅在 `config.is_decoder=True` 时相关。
         pad_token_id (`int`, *optional*, defaults to 0):
-            Padding token id.
+            填充 token ID。
         eos_token_id (`int`, *optional*, defaults to 1):
-            End of stream token id.
+            序列结束 token ID。
         bos_token_id (`int`, *optional*, defaults to 2):
-            Beginning of stream token id.
+            序列开始 token ID。
         tie_word_embeddings (`bool`, *optional*, defaults to `True`):
-            Whether to tie weight embeddings
+            是否绑定词嵌入权重
         rope_theta (`float`, *optional*, defaults to 10000.0):
-            The base period of the RoPE embeddings.
+            RoPE 嵌入的基本周期。
         attention_bias (`bool`, defaults to `False`, *optional*, defaults to `False`):
-            Whether to use a bias in the query, key, value and output projection layers during self-attention.
+            是否在自注意力期间在查询、键、值和输出投影层中使用偏置。
         attention_dropout (`float`, *optional*, defaults to 0.0):
-            The dropout ratio for the attention probabilities.
+            注意力概率的 dropout 比率。
         use_adarms (`bool`, *optional*, defaults to `False`):
-            Whether to use ADARMS.
+            是否使用自适应 RMS 归一化 (ADARMS)。
         adarms_cond_dim (`int`, *optional*, defaults to `None`):
-            The dimension of the ADARMS condition.
+            ADARMS 条件的维度。
+
+    示例:
     ```python
     >>> from transformers import GemmaModel, GemmaConfig
-    >>> # Initializing a Gemma gemma-7b style configuration
+    >>> # 初始化 Gemma-7B 风格配置
     >>> configuration = GemmaConfig()
-    >>> # Initializing a model from the gemma-7b style configuration
+    >>> # 从 Gemma-7B 风格配置初始化模型
     >>> model = GemmaModel(configuration)
-    >>> # Accessing the model configuration
+    >>> # 访问模型配置
     >>> configuration = model.config
-    ```"""
+    ```
+    """
 
     model_type = "gemma"
     keys_to_ignore_at_inference = ["past_key_values"]
@@ -138,6 +172,32 @@ class GemmaConfig(PretrainedConfig):
         adarms_cond_dim: Optional[int] = None,
         **kwargs,
     ):
+        # 初始化 GemmaConfig。
+        #
+        # 参数:
+        #     vocab_size: 词汇表大小
+        #     hidden_size: 隐藏层维度
+        #     intermediate_size: MLP 中间层维度
+        #     num_hidden_layers: Transformer 层数
+        #     num_attention_heads: 注意力头数
+        #     num_key_value_heads: 键值头数（用于 GQA）
+        #     head_dim: 每个注意力头的维度
+        #     hidden_act: 隐藏层激活函数
+        #     hidden_activation: 隐藏层激活函数（覆盖 hidden_act）
+        #     max_position_embeddings: 最大位置编码数
+        #     initializer_range: 权重初始化范围
+        #     rms_norm_eps: RMS 归一化的 epsilon
+        #     use_cache: 是否使用 KV 缓存
+        #     pad_token_id: 填充 token ID
+        #     eos_token_id: 结束 token ID
+        #     bos_token_id: 开始 token ID
+        #     tie_word_embeddings: 是否绑定输入输出嵌入
+        #     rope_theta: RoPE 位置编码的 theta 参数
+        #     attention_bias: 注意力层是否使用偏置
+        #     attention_dropout: 注意力 dropout 率
+        #     use_adarms: 是否使用自适应 RMS 归一化
+        #     adarms_cond_dim: AdaRMS 条件维度
+        #     **kwargs: 其他父类参数
         self.vocab_size = vocab_size
         self.max_position_embeddings = max_position_embeddings
         self.hidden_size = hidden_size
@@ -157,7 +217,7 @@ class GemmaConfig(PretrainedConfig):
         self.use_adarms = use_adarms
         self.adarms_cond_dim = adarms_cond_dim
 
-        # Set default for adarms_cond_dim if use_adarms is True
+        # 如果启用 AdaRMS 但未指定条件维度，默认为 hidden_size
         if self.use_adarms and self.adarms_cond_dim is None:
             self.adarms_cond_dim = self.hidden_size
 

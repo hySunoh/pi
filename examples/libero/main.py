@@ -3,6 +3,7 @@ import dataclasses
 import logging
 import math
 import pathlib
+from typing import Optional
 
 import imageio
 from libero.libero import benchmark
@@ -36,6 +37,7 @@ class Args:
     )
     num_steps_wait: int = 10  # Number of steps to wait for objects to stabilize i n sim
     num_trials_per_task: int = 50  # Number of rollouts per task
+    task_id: Optional[int] = None  # None evaluates the full suite; otherwise evaluate only this task.
 
     #################################################################################################################
     # Utils
@@ -46,13 +48,19 @@ class Args:
 
 
 def eval_libero(args: Args) -> None:
-    # Set random seed
+    # 设置随机种子
     np.random.seed(args.seed)
 
-    # Initialize LIBERO task suite
+    # 初始化任务套件 如：libero_spatial 有10个任务 考察空间泛化
     benchmark_dict = benchmark.get_benchmark_dict()
     task_suite = benchmark_dict[args.task_suite_name]()
     num_tasks_in_suite = task_suite.n_tasks
+    if args.task_id is None:
+        task_ids = range(num_tasks_in_suite)
+    elif 0 <= args.task_id < num_tasks_in_suite:
+        task_ids = [args.task_id]
+    else:
+        raise ValueError(f"task_id must be between 0 and {num_tasks_in_suite - 1}; got {args.task_id}")
     logging.info(f"Task suite: {args.task_suite_name}")
 
     pathlib.Path(args.video_out_path).mkdir(parents=True, exist_ok=True)
@@ -69,31 +77,37 @@ def eval_libero(args: Args) -> None:
         max_steps = 400  # longest training demo has 373 steps
     else:
         raise ValueError(f"Unknown task suite: {args.task_suite_name}")
-
+    # 创建客户端并连接已经启动的模型服务  后续通过 client.infer() 发送观测、接收动作。
     client = _websocket_client_policy.WebsocketClientPolicy(args.host, args.port)
 
-    # Start evaluation
+    # 开始评估
     total_episodes, total_successes = 0, 0
-    for task_id in tqdm.tqdm(range(num_tasks_in_suite)):
+    for task_id in tqdm.tqdm(task_ids):
         # Get task
         task = task_suite.get_task(task_id)
 
         # Get default LIBERO initial states
         initial_states = task_suite.get_task_init_states(task_id)
+        if not 1 <= args.num_trials_per_task <= len(initial_states):
+            raise ValueError(
+                f"num_trials_per_task must be between 1 and {len(initial_states)} "
+                f"for task {task_id}; got {args.num_trials_per_task}"
+            )
 
-        # Initialize LIBERO environment and task description
+        # 实例化仿真环境
         env, task_description = _get_libero_env(task, LIBERO_ENV_RESOLUTION, args.seed)
 
-        # Start episodes
+        # 1. 初始化统计并遍历回合
+        # 清零当前任务的计数，开始按指定次数反复尝试这个任务。
         task_episodes, task_successes = 0, 0
         for episode_idx in tqdm.tqdm(range(args.num_trials_per_task)):
             logging.info(f"\nTask: {task_description}")
 
-            # Reset environment
+            # 2. 准备本回合
+            # 重置环境、清空动作队列、恢复初始状态，初始化步数和视频帧列表。
             env.reset()
             action_plan = collections.deque()
 
-            # Set initial states
             obs = env.set_init_state(initial_states[episode_idx])
 
             # Setup
@@ -101,17 +115,17 @@ def eval_libero(args: Args) -> None:
             replay_images = []
 
             logging.info(f"Starting episode {task_episodes+1}...")
+            # 3. 进入控制循环
+            # 在步数上限内不断执行仿真
             while t < max_steps + args.num_steps_wait:
                 try:
-                    # IMPORTANT: Do nothing for the first few timesteps because the simulator drops objects
-                    # and we need to wait for them to fall
+                    
                     if t < args.num_steps_wait:
                         obs, reward, done, info = env.step(LIBERO_DUMMY_ACTION)
                         t += 1
                         continue
 
-                    # Get preprocessed image
-                    # IMPORTANT: rotate 180 degrees to match train preprocessing
+                    # 预处理相机图像
                     img = np.ascontiguousarray(obs["agentview_image"][::-1, ::-1])
                     wrist_img = np.ascontiguousarray(obs["robot0_eye_in_hand_image"][::-1, ::-1])
                     img = image_tools.convert_to_uint8(
@@ -121,12 +135,12 @@ def eval_libero(args: Args) -> None:
                         image_tools.resize_with_pad(wrist_img, args.resize_size, args.resize_size)
                     )
 
-                    # Save preprocessed image for replay video
+                    # 5. 记录视频帧，供回合结束后生成视频
                     replay_images.append(img)
-
+                    # 6. 动作队列为空时，向模型请求动作
+                    # 打包图像、机器人状态和任务指令，取得一批动作存入队列
                     if not action_plan:
-                        # Finished executing previous action chunk -- compute new chunk
-                        # Prepare observations dict
+                        
                         element = {
                             "observation/image": img,
                             "observation/wrist_image": wrist_img,
@@ -140,7 +154,7 @@ def eval_libero(args: Args) -> None:
                             "prompt": str(task_description),
                         }
 
-                        # Query model to get action
+                        # 向模型请求动作
                         action_chunk = client.infer(element)["actions"]
                         assert (
                             len(action_chunk) >= args.replan_steps
@@ -149,26 +163,28 @@ def eval_libero(args: Args) -> None:
 
                     action = action_plan.popleft()
 
-                    # Execute action in environment
+                    # 执行动作，推进仿真并获得新观测
                     obs, reward, done, info = env.step(action.tolist())
+                    
                     if done:
                         task_successes += 1
                         total_successes += 1
                         break
                     t += 1
 
-                except Exception as e:
-                    logging.error(f"Caught exception: {e}")
-                    break
-
+                except Exception:
+                    logging.exception("Evaluation aborted for task %s, episode %s", task_id, episode_idx + 1)
+                    raise
+            # 10. 更新回合计数并保存视频           
             task_episodes += 1
             total_episodes += 1
 
-            # Save a replay video of the episode
+            # 把收集的画面保存为带回合编号和结果后缀的视频。
             suffix = "success" if done else "failure"
             task_segment = task_description.replace(" ", "_")
+            video_name = f"rollout_{task_segment}_episode_{episode_idx + 1:03d}_{suffix}.mp4"
             imageio.mimwrite(
-                pathlib.Path(args.video_out_path) / f"rollout_{task_segment}_{suffix}.mp4",
+                pathlib.Path(args.video_out_path) / video_name,
                 [np.asarray(x) for x in replay_images],
                 fps=10,
             )

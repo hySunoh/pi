@@ -1,4 +1,9 @@
-"""PolaRiS baseline policy configs."""
+r"""PolaRiS 基线策略配置。
+
+本模块定义了 PolaRiS 项目的训练配置。
+PolaRiS (Polaris) 是一个基于 DROID 数据集的策略训练项目，
+支持多种模型架构（pi05、pi0、pi0-FAST）。
+"""
 
 from typing import TypeAlias
 
@@ -16,16 +21,18 @@ ModelType: TypeAlias = _model.ModelType
 
 
 def get_polaris_configs():
-    # Import here to avoid circular imports.
+    # 获取 PolaRiS 项目的所有训练配置。
+    #
+    # Returns:
+    #     训练配置列表
+    # 在这里导入以避免循环导入
     from openpi.training.config import AssetsConfig
     from openpi.training.config import RLDSDroidDataConfig
     from openpi.training.config import SimpleDataConfig
     from openpi.training.config import TrainConfig
 
     return [
-        #
-        # PolaRiS DROID jointpos policies
-        #
+        # PolaRiS DROID 关节位置策略
         TrainConfig(
             name="pi05_droid_jointpos_polaris",
             model=pi0_config.Pi0Config(action_horizon=15, pi05=True),
@@ -34,6 +41,7 @@ def get_polaris_configs():
                     assets_dir="gs://openpi-assets/checkpoints/polaris/pi05_droid_jointpos_polaris/assets",
                     asset_id="droid",
                 ),
+                # 混合采样两个数据集：90% DROID + 10% PolaRiS 协同训练数据集
                 datasets=(
                     droid_rlds_dataset.RLDSDataset(
                         name="droid",
@@ -65,7 +73,8 @@ def get_polaris_configs():
             log_interval=100,
             save_interval=1000,
             keep_period=1000,
-            num_workers=0,  # Important: RLDS DataLoader requires num_workers=0, handles multi-processing internally
+            # 重要：RLDS 数据加载器需要 num_workers=0，在内部处理多进程
+            num_workers=0,
         ),
         TrainConfig(
             name="pi0_fast_droid_jointpos_polaris",
@@ -110,12 +119,14 @@ def get_polaris_configs():
             log_interval=100,
             save_interval=1000,
             keep_period=1000,
-            num_workers=0,  # Important: RLDS DataLoader requires num_workers=0, handles multi-processing internally
+            # 重要：RLDS 数据加载器需要 num_workers=0
+            num_workers=0,
         ),
         TrainConfig(
             name="pi0_droid_jointpos_polaris",
             model=pi0_config.Pi0Config(
                 # action_dim=8, # leave as 32 default...
+                # action_dim=8, # 保留默认 32...
                 action_horizon=10,
                 max_token_len=100,
             ),
@@ -155,12 +166,14 @@ def get_polaris_configs():
             log_interval=100,
             save_interval=1000,
             keep_period=1000,
-            num_workers=0,  # Important: RLDS DataLoader requires num_workers=0, handles multi-processing internally
+            # 重要：RLDS 数据加载器需要 num_workers=0
+            num_workers=0,
         ),
         TrainConfig(
             name="pi0_droid_jointpos_100k_polaris",
             model=pi0_config.Pi0Config(
                 # action_dim=8, # leave as 32 default...
+                # action_dim=8, # 保留默认 32...
                 action_horizon=10,
                 max_token_len=100,
             ),
@@ -200,9 +213,10 @@ def get_polaris_configs():
             log_interval=100,
             save_interval=1000,
             keep_period=1000,
-            num_workers=0,  # Important: RLDS DataLoader requires num_workers=0, handles multi-processing internally
+            # 重要：RLDS 数据加载器需要 num_workers=0
+            num_workers=0,
         ),
-        # openpi doesn't support finetuning of binning policies, so this is an inference-only config
+        # openpi 不支持分箱策略的微调，因此这只是推理配置
         TrainConfig(
             name="paligemma_binning_droid_jointpos",
             model=pi0_fast.Pi0FASTConfig(

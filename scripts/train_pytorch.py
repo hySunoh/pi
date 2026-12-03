@@ -23,6 +23,13 @@ Multi-Node Training:
 
 """
 
+# 中文阅读路线：配置 -> 设备/DDP -> 数据批次 -> PI0Pytorch -> 损失 -> 反向传播 -> 保存。
+# 这是 PyTorch 训练入口；前向、梯度和优化器都由 PyTorch 执行。
+# jax.tree.map 仅用于遍历嵌套数据结构，不负责这里的模型计算或自动求导。
+# 常见批次形状：图像 [B, 3, H, W]，状态 [B, D]，动作 [B, T, D]。
+# B 是当前进程的批量大小，T 是动作块长度，D 是配置规定并经数据管线对齐的维度。
+# 单卡用 python 启动；多卡用 torchrun 启动，每个进程负责一张 GPU。
+# 阅读时可先看 main/train_loop，再回头看 DDP、日志和检查点辅助函数。
 import dataclasses
 import gc
 import logging
@@ -48,10 +55,12 @@ import openpi.training.data_loader as _data
 
 
 def init_logging():
+    # 统一日志格式：时间、级别、进程号和源代码位置，便于定位多进程训练的问题。
     level_mapping = {"DEBUG": "D", "INFO": "I", "WARNING": "W", "ERROR": "E", "CRITICAL": "C"}
 
     class CustomFormatter(logging.Formatter):
         def format(self, record):
+            # 把 INFO 等级别缩写成单个字符，实际日志内容仍交给父类格式化。
             record.levelname = level_mapping.get(record.levelname, record.levelname)
             return super().format(record)
 
@@ -71,6 +80,7 @@ def init_logging():
 
 def init_wandb(config: _config.TrainConfig, *, resuming: bool, enabled: bool = True):
     """Initialize wandb logging."""
+    # 初始化实验记录；关闭 wandb 时进入 disabled 模式，不创建在线实验记录。
     if not enabled:
         wandb.init(mode="disabled")
         return
@@ -79,6 +89,7 @@ def init_wandb(config: _config.TrainConfig, *, resuming: bool, enabled: bool = T
     if not ckpt_dir.exists():
         raise FileNotFoundError(f"Checkpoint directory {ckpt_dir} does not exist.")
 
+    # 续训读取原来的 run id，把新日志接到同一次实验；新训练则保存新 id 供下次恢复。
     if resuming:
         run_id = (ckpt_dir / "wandb_id.txt").read_text().strip()
         wandb.init(id=run_id, resume="must", project=config.project_name)
@@ -92,6 +103,8 @@ def init_wandb(config: _config.TrainConfig, *, resuming: bool, enabled: bool = T
 
 
 def setup_ddp():
+    # torchrun 通过环境变量提供进程信息；WORLD_SIZE 是所有节点的总进程数。
+    # WORLD_SIZE=1 时跳过分布式初始化；GPU 通信用 NCCL，CPU 通信用 Gloo。
     world_size = int(os.environ.get("WORLD_SIZE", "1"))
     use_ddp = world_size > 1
     if use_ddp and not torch.distributed.is_initialized():
@@ -102,6 +115,8 @@ def setup_ddp():
         if os.environ.get("TORCH_DISTRIBUTED_DEBUG") is None:
             os.environ["TORCH_DISTRIBUTED_DEBUG"] = "INFO"
 
+    # LOCAL_RANK 是当前节点内的编号，用来选 GPU；RANK 是全局编号。
+    # 多节点运行应由 torchrun 设置 LOCAL_RANK，不能把全局 rank 直接当成本机 GPU 编号。
     local_rank = int(os.environ.get("LOCAL_RANK", os.environ.get("RANK", "0")))
     device = torch.device(f"cuda:{local_rank}" if torch.cuda.is_available() else "cpu")
     if torch.cuda.is_available():
@@ -110,12 +125,14 @@ def setup_ddp():
 
 
 def cleanup_ddp():
+    # 等待所有进程到达结束点，再释放进程组；只适用于各进程正常结束的清理路径。
     if torch.distributed.is_initialized():
         torch.distributed.barrier()
         torch.distributed.destroy_process_group()
 
 
 def set_seed(seed: int, local_rank: int):
+    # 基础种子加上本机进程编号，让不同本机进程使用不同的随机流。
     torch.manual_seed(seed + local_rank)
     np.random.seed(seed + local_rank)
     if torch.cuda.is_available():
@@ -123,13 +140,14 @@ def set_seed(seed: int, local_rank: int):
 
 
 def build_datasets(config: _config.TrainConfig):
-    # Use the unified data loader with PyTorch framework
+    # 复用统一的数据配置与变换，但指定返回 PyTorch 张量；同时返回归一化等数据配置。
     data_loader = _data.create_data_loader(config, framework="pytorch", shuffle=True)
     return data_loader, data_loader.data_config()
 
 
 def get_model_state_dict(model):
     """Get state dict from model, handling DDP wrapper."""
+    # DDP 将真实模型放在 .module 下；取内部模型可避免 state_dict 键名前多一层 module。
     return (
         model.module.state_dict()
         if isinstance(model, torch.nn.parallel.DistributedDataParallel)
@@ -139,6 +157,7 @@ def get_model_state_dict(model):
 
 def get_model_parameters(model):
     """Get parameters from model, handling DDP wrapper."""
+    # 按同样方式解开 DDP 包装，得到真实模型参数的迭代器。
     return (
         model.module.parameters()
         if isinstance(model, torch.nn.parallel.DistributedDataParallel)
@@ -148,12 +167,14 @@ def get_model_parameters(model):
 
 def save_checkpoint(model, optimizer, global_step, config, is_main, data_config):
     """Save a checkpoint with model state, optimizer state, and metadata."""
+    # 只由全局 rank 0 写检查点，避免多个进程同时写同一路径。
     if not is_main:
         return
 
-    # Only save if it's time to save or if it's the final step
+    # 保存条件以本行代码为准：正的 save_interval 整数倍，或 num_train_steps - 1。
+    # 调用处先递增 global_step 再传入；不能仅凭上方英文注释认定退出前一定额外保存一次。
     if (global_step % config.save_interval == 0 and global_step > 0) or global_step == config.num_train_steps - 1:
-        # Create temporary directory for atomic checkpoint saving
+        # 先写 tmp_<step>，全部文件写完后再改名为数字目录；加载器只扫描数字目录。
         final_ckpt_dir = config.checkpoint_dir / f"{global_step}"
         tmp_ckpt_dir = config.checkpoint_dir / f"tmp_{global_step}"
 
@@ -162,14 +183,14 @@ def save_checkpoint(model, optimizer, global_step, config, is_main, data_config)
             shutil.rmtree(tmp_ckpt_dir)
         tmp_ckpt_dir.mkdir(parents=True, exist_ok=True)
 
-        # Save model state using safetensors (handle shared tensors)
+        # save_model 能处理模型中共享存储的权重；这里保存模型参数，下一段另存优化器状态。
         model_to_save = model.module if isinstance(model, torch.nn.parallel.DistributedDataParallel) else model
         safetensors.torch.save_model(model_to_save, tmp_ckpt_dir / "model.safetensors")
 
-        # Save optimizer state using PyTorch format
+        # AdamW 的动量等历史状态也要保存，否则仅恢复权重不等于从原来的优化过程继续。
         torch.save(optimizer.state_dict(), tmp_ckpt_dir / "optimizer.pt")
 
-        # Save training metadata (avoid saving full config to prevent JAX/Flax compatibility issues)
+        # 实际元数据包含训练步数、转成字典的完整配置和时间戳，以此处字段为准。
         metadata = {
             "global_step": global_step,
             "config": dataclasses.asdict(config),
@@ -177,12 +198,12 @@ def save_checkpoint(model, optimizer, global_step, config, is_main, data_config)
         }
         torch.save(metadata, tmp_ckpt_dir / "metadata.pt")
 
-        # save norm stats
+        # 随权重保存训练所用的归一化统计量，供推理时按相同尺度处理状态和动作。
         norm_stats = data_config.norm_stats
         if norm_stats is not None and data_config.asset_id is not None:
             _normalize.save(tmp_ckpt_dir / "assets" / data_config.asset_id, norm_stats)
 
-        # Atomically move temp directory to final location
+        # 若同一步数已有目录会先删除，再把写好的临时目录改名；这些操作只发生在主进程。
         if final_ckpt_dir.exists():
             shutil.rmtree(final_ckpt_dir)
         tmp_ckpt_dir.rename(final_ckpt_dir)
@@ -196,6 +217,7 @@ def save_checkpoint(model, optimizer, global_step, config, is_main, data_config)
 
 def load_checkpoint(model, optimizer, checkpoint_dir, device):
     """Load the latest checkpoint and return the global step."""
+    # 选步数最大的数字目录；tmp_* 是未完成的保存目录，不参与恢复。
     checkpoint_steps = [
         int(d.name)
         for d in checkpoint_dir.iterdir()
@@ -208,7 +230,8 @@ def load_checkpoint(model, optimizer, checkpoint_dir, device):
     latest_step = max(checkpoint_steps)
     ckpt_dir = checkpoint_dir / f"{latest_step}"
 
-    # Clear memory before loading checkpoints
+    # 分阶段释放缓存和临时 Python 对象，降低加载权重、优化器时的瞬时显存占用。
+    # empty_cache 不会释放仍被张量引用的显存，也不能替代足够的设备容量。
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
         gc.collect()
@@ -219,6 +242,7 @@ def load_checkpoint(model, optimizer, checkpoint_dir, device):
         logging.info("Loading model state...")
         safetensors_path = ckpt_dir / "model.safetensors"
 
+        # 恢复模型权重；有 DDP 包装时仍加载到内部的真实模型。
         if safetensors_path.exists():
             model_to_load = model.module if isinstance(model, torch.nn.parallel.DistributedDataParallel) else model
             safetensors.torch.load_model(model_to_load, safetensors_path, device=str(device))
@@ -234,6 +258,8 @@ def load_checkpoint(model, optimizer, checkpoint_dir, device):
         logging.info("Loading optimizer state...")
         optimizer_path = ckpt_dir / "optimizer.pt"
 
+        # 恢复优化器的动量和参数组设置。这里读取本实验保存的 .pt 文件；
+        # weights_only=False 会反序列化 Python 对象，因此路径应指向可信的检查点。
         if optimizer_path.exists():
             optimizer_state_dict = torch.load(optimizer_path, map_location=device, weights_only=False)
             logging.info("Loaded optimizer state from pt format")
@@ -248,6 +274,7 @@ def load_checkpoint(model, optimizer, checkpoint_dir, device):
 
         # Load metadata
         logging.info("Loading metadata...")
+        # 恢复已完成的训练步数；缺少 global_step 字段时才使用目录名里的步数。
         metadata = torch.load(ckpt_dir / "metadata.pt", map_location=device, weights_only=False)
         global_step = metadata.get("global_step", latest_step)
         del metadata
@@ -258,6 +285,7 @@ def load_checkpoint(model, optimizer, checkpoint_dir, device):
         logging.info(f"Successfully loaded all checkpoint components from step {latest_step}")
         return global_step
 
+    # 显存不足时记录诊断信息再抛出异常；其他 RuntimeError 保留原始异常。
     except RuntimeError as e:
         if "out of memory" in str(e):
             # Clear memory and provide detailed error message
@@ -273,6 +301,7 @@ def load_checkpoint(model, optimizer, checkpoint_dir, device):
 
 def get_latest_checkpoint_step(checkpoint_dir):
     """Get the latest checkpoint step number from a checkpoint directory."""
+    # 仅查找最新数字目录，不读取参数；没有候选时返回 None，由调用方决定是否报错。
     checkpoint_steps = [
         int(d.name)
         for d in checkpoint_dir.iterdir()
@@ -283,9 +312,12 @@ def get_latest_checkpoint_step(checkpoint_dir):
 
 def log_memory_usage(device, step, phase="unknown"):
     """Log detailed memory usage information."""
+    # CPU 环境跳过显存统计；以下容量以 1e9 字节为一 GB。
     if not torch.cuda.is_available():
         return
 
+    # allocated 是活跃张量占用，reserved 是 PyTorch 分配器保留的总空间。
+    # 此处 free = reserved - allocated，只是分配器池内的空闲量，不是整张 GPU 的剩余显存。
     memory_allocated = torch.cuda.memory_allocated(device) / 1e9
     memory_reserved = torch.cuda.memory_reserved(device) / 1e9
     memory_free = torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device)
@@ -307,12 +339,16 @@ def log_memory_usage(device, step, phase="unknown"):
 
 
 def train_loop(config: _config.TrainConfig):
+    # 训练总入口：每个进程构建自己的模型和批次，DDP 在反向传播中同步梯度。
+    # is_main 使用全局 rank 判断，避免多节点上出现多个写日志/权重的主进程。
     use_ddp, local_rank, device = setup_ddp()
     is_main = (not use_ddp) or (dist.get_rank() == 0)
     set_seed(config.seed, local_rank)
 
     # Initialize checkpoint directory and wandb
     resuming = False
+    # resume 要求实验目录已有数字检查点；overwrite 则会删除这个实验的旧目录。
+    # 目录存在性检查不等于所有检查点文件都有效，具体文件会在 load_checkpoint 中读取检查。
     if config.resume:
         # Find checkpoint directory based on experiment name
         exp_checkpoint_dir = config.checkpoint_dir
@@ -346,9 +382,8 @@ def train_loop(config: _config.TrainConfig):
     if is_main:
         init_wandb(config, resuming=resuming, enabled=config.wandb_enabled)
 
-    # Build data loader using the unified data loader
-    # Calculate effective batch size per GPU for DDP
-    # For N GPUs, each GPU should get batch_size/N samples, so total across all GPUs is batch_size
+    # config.batch_size 表示所有进程合计的批量大小；每个进程使用 batch_size // world_size。
+    # 实际划分由统一加载器完成，因此传入 build_datasets 时不再手动除一次。
     world_size = torch.distributed.get_world_size() if use_ddp else 1
     effective_batch_size = config.batch_size // world_size
     logging.info(
@@ -360,7 +395,7 @@ def train_loop(config: _config.TrainConfig):
 
     # Log sample images to wandb on first batch
     if is_main and config.wandb_enabled and not resuming:
-        # Create a separate data loader for sample batch to avoid consuming the main loader
+        # 另建加载器仅用于记录样例图，避免这次可视化消耗主训练迭代器的数据。
         sample_data_loader = _data.create_data_loader(config, framework="pytorch", shuffle=False)
         sample_batch = next(iter(sample_data_loader))
         # Convert observation and actions to torch tensors
@@ -373,8 +408,7 @@ def train_loop(config: _config.TrainConfig):
         # Get batch size from the first image tensor
         batch_size = next(iter(sample_batch["image"].values())).shape[0]
         for i in range(min(5, batch_size)):
-            # Concatenate all camera views horizontally for this batch item
-            # Convert from NCHW to NHWC format for wandb
+            # 训练图像是 NCHW；这里取单张 CHW，转成 HWC 后沿宽度拼接不同相机，仅用于展示。
             img_concatenated = torch.cat([img[i].permute(1, 2, 0) for img in sample_batch["image"].values()], axis=1)
             img_concatenated = img_concatenated.cpu().numpy()
             images_to_log.append(wandb.Image(img_concatenated))
@@ -389,7 +423,8 @@ def train_loop(config: _config.TrainConfig):
             torch.cuda.empty_cache()
         logging.info("Cleared sample batch and data loader from memory")
 
-    # Build model
+    # 模型结构由配置确定，包括动作维度、动作块长度、专家大小和 pi05 开关。
+    # dtype 使用 pytorch_training_precision；下方通过 object.__setattr__ 更新冻结配置对象。
     if not isinstance(config.model, openpi.models.pi0_config.Pi0Config):
         # Convert dataclass to Pi0Config if needed
         model_cfg = openpi.models.pi0_config.Pi0Config(
@@ -408,6 +443,8 @@ def train_loop(config: _config.TrainConfig):
 
     model = openpi.models_pytorch.pi0_pytorch.PI0Pytorch(model_cfg).to(device)
 
+    # 梯度检查点：少保存中间激活，反向时重新计算，用额外计算换显存。
+    # 它与把模型保存到磁盘的训练检查点是两件事。
     if hasattr(model, "gradient_checkpointing_enable"):
         enable_gradient_checkpointing = True
         model.gradient_checkpointing_enable()
@@ -420,7 +457,7 @@ def train_loop(config: _config.TrainConfig):
     if is_main and torch.cuda.is_available():
         log_memory_usage(device, 0, "after_model_creation")
 
-    # Enable memory optimizations for large-scale training
+    # 当前实现只在至少 8 个进程时启用这一组 cuDNN、TF32 和分配器选项。
     if world_size >= 8:
         torch.backends.cudnn.benchmark = True
         torch.backends.cuda.matmul.allow_tf32 = True
@@ -429,6 +466,9 @@ def train_loop(config: _config.TrainConfig):
         os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "max_split_size_mb:128,expandable_segments:True"
         logging.info("Enabled memory optimizations for 8+ GPU training")
 
+    # DDP 为每个进程包装同结构模型，并在 backward 时同步参数梯度。
+    # 此处 find_unused_parameters 实际为 True，会检查未参与本次计算的参数。
+    # gradient_as_bucket_view 让梯度复用通信缓冲区；static_graph 要求计算图/参数使用情况稳定。
     if use_ddp:
         model = torch.nn.parallel.DistributedDataParallel(
             model,
@@ -438,7 +478,8 @@ def train_loop(config: _config.TrainConfig):
             static_graph=world_size >= 8,  # Enable for 8+ GPUs
         )
 
-    # Load weights from weight_loader if specified (for fine-tuning)
+    # 微调初始化只从 pytorch_weight_path 加载模型权重，不恢复旧优化器或旧步数。
+    # resume 的完整恢复在创建优化器后执行；同时配置时，后面的续训权重会覆盖这里的初始化。
     if config.pytorch_weight_path is not None:
         logging.info(f"Loading weights from: {config.pytorch_weight_path}")
 
@@ -448,13 +489,13 @@ def train_loop(config: _config.TrainConfig):
         )
         logging.info(f"Loaded PyTorch weights from {config.pytorch_weight_path}")
 
-    # Optimizer + learning rate schedule from config
+    # 学习率先预热到 peak_lr，再余弦衰减到 decay_lr；均使用配置中的步数。
     warmup_steps = config.lr_schedule.warmup_steps
     peak_lr = config.lr_schedule.peak_lr
     decay_steps = config.lr_schedule.decay_steps
     end_lr = config.lr_schedule.decay_lr
 
-    # Create optimizer with config parameters
+    # AdamW 更新传入的模型参数；betas 控制动量平均，eps 防止除零，weight_decay 控制权重衰减。
     optim = torch.optim.AdamW(
         model.parameters(),
         lr=peak_lr,
@@ -465,16 +506,18 @@ def train_loop(config: _config.TrainConfig):
 
     # Load checkpoint if resuming
     global_step = 0
+    # 此时优化器已经创建，才能一起恢复模型、优化器历史状态和 global_step。
     if resuming:
         global_step = load_checkpoint(model, optim, config.checkpoint_dir, device)
         logging.info(f"Resumed training from step {global_step}")
 
     def lr_schedule(step: int):
+        # 前 warmup_steps 步线性升温；步数从 0 开始，初值为 peak_lr / (warmup_steps + 1)。
         if step < warmup_steps:
             # Match JAX behavior: start from peak_lr / (warmup_steps + 1)
             init_lr = peak_lr / (warmup_steps + 1)
             return init_lr + (peak_lr - init_lr) * step / warmup_steps
-        # cosine decay
+        # 余弦进度最多取 1；达到 decay_steps 后保持最低学习率。
         progress = min(1.0, (step - warmup_steps) / max(1, decay_steps - warmup_steps))
         cos = 0.5 * (1 + np.cos(np.pi * progress))
         return end_lr + (peak_lr - end_lr) * cos
@@ -506,8 +549,9 @@ def train_loop(config: _config.TrainConfig):
         else None
     )
 
+    # 以优化器更新次数作为终止条件；一轮数据耗尽后继续取下一轮，直到达到目标步数。
     while global_step < config.num_train_steps:
-        # Set epoch for distributed training
+        # 仅当加载器暴露 set_epoch 时才更新分布式打乱种子，具体支持情况取决于包装器。
         if use_ddp and hasattr(loader, "set_epoch"):
             loader.set_epoch(global_step // len(loader))
 
@@ -516,7 +560,8 @@ def train_loop(config: _config.TrainConfig):
             if global_step >= config.num_train_steps:
                 break
 
-            # The unified data loader returns (observation, actions) tuple
+            # 把 Observation 中各叶子张量移到当前设备；jax.tree.map 只做容器遍历。
+            # actions 为 [B, T, D] 的真实动作块，以 float32 参与流匹配目标计算。
             observation = jax.tree.map(lambda x: x.to(device), observation)  # noqa: PLW2901
             actions = actions.to(torch.float32)  # noqa: PLW2901
             actions = actions.to(device)  # noqa: PLW2901
@@ -525,7 +570,8 @@ def train_loop(config: _config.TrainConfig):
             for pg in optim.param_groups:
                 pg["lr"] = lr_schedule(global_step)
 
-            # Forward pass
+            # PI0Pytorch.forward 在内部采样噪声和连续时间，学习速度 noise - actions。
+            # 标准返回逐元素平方误差 [B, T, D]；下面取平均形成标量损失，并兼容列表等返回形式。
             losses = model(observation, actions)
             # Ensure losses is a tensor and handle different return types
             if isinstance(losses, list | tuple):
@@ -535,17 +581,17 @@ def train_loop(config: _config.TrainConfig):
 
             loss = losses.mean()
 
-            # Backward pass
+            # 沿 PyTorch 计算图反向传播，产生参数梯度；DDP 的梯度同步也发生在这个阶段。
             loss.backward()
 
             # Log memory usage after backward pass
             if global_step < 5 and is_main and torch.cuda.is_available():
                 log_memory_usage(device, global_step, "after_backward")
 
-            # Gradient clipping
+            # 按所有参数梯度的总范数裁剪，防止一次更新过大；返回值是裁剪之前的总范数。
             grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=config.optimizer.clip_gradient_norm)
 
-            # Optimizer step
+            # 使用本批梯度更新参数，再将梯度设为 None；此训练循环没有跨批次梯度累积。
             optim.step()
             optim.zero_grad(set_to_none=True)
 
@@ -557,6 +603,7 @@ def train_loop(config: _config.TrainConfig):
 
             # Collect stats
             if is_main:
+                # 记录主进程自己的 loss 和梯度范数；这里没有对各 rank 的日志值额外做 all_reduce。
                 infos.append(
                     {
                         "loss": loss.item(),
@@ -568,7 +615,7 @@ def train_loop(config: _config.TrainConfig):
             if is_main and (global_step % config.log_interval == 0):
                 elapsed = time.time() - start_time
 
-                # Average stats over log interval
+                # 对自上次记录以来收集的批次指标求平均，再输出到终端和可选的 wandb。
                 avg_loss = sum(info["loss"] for info in infos) / len(infos)
                 avg_lr = sum(info["learning_rate"] for info in infos) / len(infos)
 
@@ -600,6 +647,7 @@ def train_loop(config: _config.TrainConfig):
                 start_time = time.time()
                 infos = []  # Reset stats collection
 
+            # 完成一次更新后步数加一，再按 save_checkpoint 中的条件决定是否落盘。
             global_step += 1
             # Save checkpoint using the new mechanism
             save_checkpoint(model, optim, global_step, config, is_main, data_config)
@@ -619,10 +667,12 @@ def train_loop(config: _config.TrainConfig):
     if is_main and config.wandb_enabled:
         wandb.finish()
 
+    # 结束进度条和实验记录后，等待其他进程并释放分布式通信资源。
     cleanup_ddp()
 
 
 def main():
+    # 命令行先选择训练配置并应用覆盖参数，再进入 PyTorch 训练循环。
     init_logging()
     config = _config.cli()
     train_loop(config)
